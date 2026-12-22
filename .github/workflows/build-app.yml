@@ -1,0 +1,106 @@
+name: Build AirMouse.app
+
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]   # attach the app to each release you publish on GitHub
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest   # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: pip install pyinstaller rumps
+
+      - name: Make the app icon
+        run: |
+          mkdir AirMouse.iconset
+          for s in 16 32 128 256 512; do
+            sips -z $s $s assets/icon.png --out AirMouse.iconset/icon_${s}x${s}.png >/dev/null
+            sips -z $((s*2)) $((s*2)) assets/icon.png --out AirMouse.iconset/icon_${s}x${s}@2x.png >/dev/null
+          done
+          iconutil -c icns AirMouse.iconset -o AirMouse.icns
+
+      - name: Build AirMouse.app
+        run: |
+          pyinstaller --noconfirm --windowed --name AirMouse --icon AirMouse.icns \
+            --osx-bundle-identifier io.github.martinvarleite-cloud.airmouse airmouse.py
+          PLIST=dist/AirMouse.app/Contents/Info.plist
+          plutil -replace LSUIElement -bool true "$PLIST"   # menu bar only, no Dock icon
+          plutil -replace NSLocalNetworkUsageDescription -string "AirMouse talks to your phone over your Wi-Fi." "$PLIST"
+
+      # Signing with the same certificate every time lets macOS remember the
+      # Accessibility permission across updates. Without the secrets it falls back
+      # to an ad-hoc signature, which macOS treats as a new app on every build.
+      - name: Sign the app
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$CERT_P12" ]; then
+            echo "No signing certificate set up; using an ad-hoc signature."
+            codesign --force --deep --sign - dist/AirMouse.app
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KCPW=$(uuidgen)
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          codesign --force --deep --keychain "$KC" --sign "AirMouse Self-Signed" dist/AirMouse.app
+          codesign -dvv dist/AirMouse.app 2>&1 | grep -E "Authority|Identifier"
+          rm -f "$RUNNER_TEMP/cert.p12"
+
+      - name: Check that it starts
+        run: |
+          dist/AirMouse.app/Contents/MacOS/AirMouse &
+          sleep 10
+          code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/v)
+          kill %1 || true
+          echo "server answered $code"
+          test "$code" = "403"   # up, and refusing requests without the secret key
+
+      - name: Zip it
+        run: ditto -c -k --keepParent dist/AirMouse.app AirMouse-macOS.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AirMouse-macOS
+          path: AirMouse-macOS.zip
+
+      - name: Read the version
+        id: ver
+        run: echo "v=$(sed -n 's/^APP_VERSION = "\(.*\)".*/\1/p' airmouse.py)" >> "$GITHUB_OUTPUT"
+
+      # Every push to main updates the release for APP_VERSION; bump it to make a new release.
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.v }}
+          name: AirMouse ${{ steps.ver.outputs.v }}
+          target_commitish: ${{ github.sha }}
+          files: AirMouse-macOS.zip
+          body_path: RELEASE_NOTES.md
+          make_latest: true
+
+      - name: Attach to a release you published by hand
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: AirMouse-macOS.zip

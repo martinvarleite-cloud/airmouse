@@ -1,0 +1,8 @@
+# Created on first run, private to your Mac
+airmouse-cert.pem
+airmouse-key.pem
+airmouse-token.txt
+airmouse.pid
+airmouse-qr.html
+__pycache__/
+.DS_Store
